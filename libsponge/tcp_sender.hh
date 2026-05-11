@@ -9,6 +9,18 @@
 #include <functional>
 #include <queue>
 
+// ===== TCP 发送器（TCPSender）的实现 =====
+//
+// 核心职责：
+//   1. 从 ByteStream 读取数据，构造 TCP 报文段，尽可能填满接收方窗口
+//   2. 跟踪在途报文段（已发未确认），超时则重传
+//   3. 处理接收方返回的 ACK，释放已确认的报文段
+//
+// 三个驱动函数的调用时机：
+//   fill_window()  → 有数据可发、或窗口更新时调用
+//   ack_received() → 收到对方的 ACK 时调用
+//   tick()         → 时钟中断时调用（检查超时重传）
+
 // ===== 重传定时器（RetransmissionTimer） =====
 //
 // TCP 的可靠传输依赖"超时重传"机制：

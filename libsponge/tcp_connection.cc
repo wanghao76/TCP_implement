@@ -83,7 +83,7 @@ void TCPConnection::segment_received(const TCPSegment &seg) {
     // 如果报文段带有 ACK，把 ackno 和窗口大小交给 Sender 处理
     // Sender 会据此释放已确认的在途报文段，并尝试发送更多数据
     if(seg.header().ack)
-        _sender.ack_received(seg.header().ackno, seg.header().win);
+        _sender.ack_recei  ved(seg.header().ackno, seg.header().win);
     
     // 保活应答：如果对方发了占序列号空间的数据（data/SYN/FIN），
     // 而 Sender 恰好没有数据要发，也要回一个空 ACK 表示"我收到了"

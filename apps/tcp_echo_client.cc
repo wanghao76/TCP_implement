@@ -42,6 +42,33 @@ int main(int argc, char **argv) {
         adapter_config.destination = {server_ip, port};  // 目标地址
 
         // === 第二步：创建基于 UDP 的自定义 TCP Socket ===
+        //
+        // 为什么要用 UDP 承载 TCP？
+        //   操作系统的 TCP 协议栈运行在内核层，用户态程序无法直接注入原始 TCP 报文。
+        //   但 UDP 套接字可以在用户态自由收发任意 payload，因此这里把我们自己实现的
+        //   TCP 报文段（TCPSegment）序列化后塞进 UDP 的 payload 传输，
+        //   接收方再从 UDP payload 里解析出 TCP 报文段交给我们的协议栈处理。
+        //   这是一种"TCP over UDP"隧道，让用户态 TCP 实现得以运行。
+        //
+        // 对象构造分三层（由内到外）：
+        //
+        //   ① UDPSocket udp_sock
+        //      最底层：操作系统提供的真实 UDP 套接字，负责在网络上收发 UDP 数据报。
+        //
+        //   ② TCPOverUDPSocketAdapter(move(udp_sock))
+        //      中间层（适配器）：接管 UDPSocket 的所有权（move 语义，避免拷贝）。
+        //      提供两个关键方法：
+        //        - read()  : 从 UDP payload 中解析 TCPSegment，并过滤不相关的数据报
+        //        - write() : 把 TCPSegment 序列化后写入 UDP payload 发送出去
+        //      相当于把"UDP 收发接口"翻译成"TCP 报文段收发接口"。
+        //
+        //   ③ TCPSpongeSocket<TCPOverUDPSocketAdapter>  (即 TCPOverUDPSpongeSocket)
+        //      最外层（完整 TCP socket）：
+        //        - 内部持有我们实现的 TCPConnection（含 TCPSender + TCPReceiver）
+        //        - 用 socketpair() 创建一对 Unix 域套接字作为"应用 ↔ TCP线程"的管道
+        //        - 启动后台线程运行事件循环，处理四条 I/O 规则（见 _initialize_TCP）
+        //        - 对外暴露类似标准 socket 的 connect/read/write 接口
+        //      用户代码只需操作这一层，底层的 TCP 状态机、重传、流量控制全部透明。
         UDPSocket udp_sock;
         TCPOverUDPSpongeSocket tcp_socket(TCPOverUDPSocketAdapter(move(udp_sock)));
 
@@ -68,7 +95,27 @@ int main(int argc, char **argv) {
             }
 
             // 通过我们的 TCP 协议栈发送数据
-            // 数据流经：ByteStream → TCPSender → TCPConnection → UDP → 网络
+            //
+            // 注意：这里调用的是 FileDescriptor::write()（继承链：TCPSpongeSocket
+            // → LocalStreamSocket → Socket → FileDescriptor），NOT TCPConnection::write()。
+            // 实际是向 socketpair 的 fd0 端写入字节。
+            //
+            // 完整数据流（跨越两个线程）：
+            //
+            //   [应用线程]
+            //   tcp_socket.write(input)
+            //     └─ FileDescriptor::write() → ::write(fd0, input)
+            //                                         │
+            //                               socketpair 管道（内核）
+            //                                         │
+            //   [TCP 后台线程] EventLoop Rule2 触发（fd1 可读）
+            //     └─ _thread_data.read() → ::read(fd1)
+            //     └─ _tcp->write(data)   → TCPConnection::write()
+            //          └─ _sender.stream_in().write(data) → ByteStream（出方向缓冲）
+            //          └─ _sender.fill_window()           → 构造 TCPSegment
+            //          └─ send_segment()                  → 附加 ACK/win → _segments_out
+            //   EventLoop Rule4 触发（_datagram_adapter 可写）
+            //     └─ adapter.write(seg) → seg.serialize() → UDPSocket::sendto() → 网络
             tcp_socket.write(input);
             cout << "[客户端] 已发送 " << input.size() << " 字节\n";
 

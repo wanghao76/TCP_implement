@@ -9,33 +9,48 @@
 #include <sys/socket.h>
 #include <utility>
 
+// 【Address 类整体设计】
+// POSIX 网络 API 存在历史遗留的类型混乱：
+//   真实地址类型：sockaddr_in（IPv4, 16字节）、sockaddr_in6（IPv6, 28字节）...
+//   系统调用接口：connect/bind/sendto 统一只接受 sockaddr * 指针
+// 应对方式：用 sockaddr_storage（足够大、对齐正确的 union）存储任意地址，
+//           用 reinterpret_cast 在需要时转成 sockaddr *。
+// Address 类将这套复杂的 C 风格用法封装成干净的 C++ 接口。
+
 //! Wrapper around [IPv4 addresses](@ref man7::ip) and DNS operations.
 class Address {
   public:
     //! \brief Wrapper around [sockaddr_storage](@ref man7::socket).
     //! \details A `sockaddr_storage` is enough space to store any socket address (IPv4 or IPv6).
+    // 【Raw 内嵌类】
+    // 作用：把 sockaddr_storage 包一层，提供隐式转换运算符，
+    //       让它可以直接当 sockaddr * 传给系统调用（connect/bind 等）。
+    // 为什么不直接用 sockaddr_storage？因为系统调用要的是指针，
+    // 而直接 &storage 需要 reinterpret_cast，封装在这里避免到处强转。
     class Raw {
       public:
-        sockaddr_storage storage{};  //!< The wrapped struct itself.
-        operator sockaddr *();
-        operator const sockaddr *() const;
+        sockaddr_storage storage{};  //!< 实际存储空间，足以容纳任何地址类型
+        operator sockaddr *();             // 隐式转换：传给 connect/bind 等写操作
+        operator const sockaddr *() const; // 隐式转换：传给 getnameinfo 等读操作
     };
 
   private:
-    socklen_t _size;  //!< Size of the wrapped address.
-    Raw _address{};   //!< A wrapped [sockaddr_storage](@ref man7::socket) containing the address.
+    socklen_t _size;  //!< 实际地址的字节数（IPv4=sizeof(sockaddr_in)=16）
+    Raw _address{};   //!< 存储地址的 sockaddr_storage 包装
 
-    //! Constructor from ip/host, service/port, and hints to the resolver.
+    //! 私有：通过 getaddrinfo hints 构造（DNS解析的核心路径）
     Address(const std::string &node, const std::string &service, const addrinfo &hints);
 
   public:
-    //! Construct by resolving a hostname and servicename.
+    //! 通过主机名+服务名构造，内部调用 getaddrinfo 做 DNS 解析
+    //! 例如：Address("google.com", "https")
     Address(const std::string &hostname, const std::string &service);
 
-    //! Construct from dotted-quad string ("18.243.0.1") and numeric port.
+    //! 通过点分十进制 IP + 端口号构造，不做 DNS 解析
+    //! 例如：Address("8.8.8.8", 53)
     Address(const std::string &ip, const std::uint16_t port = 0);
 
-    //! Construct from a [sockaddr *](@ref man7::socket).
+    //! 从原始 sockaddr * 构造（接收 recvfrom 等系统调用返回的地址时使用）
     Address(const sockaddr *addr, const std::size_t size);
 
     //! Equality comparison.
@@ -45,26 +60,27 @@ class Address {
     //! \name Conversions
     //!@{
 
-    //! Dotted-quad IP address string ("18.243.0.1") and numeric port.
+    //! 返回点分十进制 IP 字符串和端口号，内部调用 getnameinfo
     std::pair<std::string, uint16_t> ip_port() const;
-    //! Dotted-quad IP address string ("18.243.0.1").
+    //! 只取 IP 字符串（"18.243.0.1"）
     std::string ip() const { return ip_port().first; }
-    //! Numeric port (host byte order).
+    //! 只取端口号（主机字节序）
     uint16_t port() const { return ip_port().second; }
-    //! Numeric IP address as an integer (i.e., in [host byte order](\ref man3::byteorder)).
+    //! 取 32 位整数形式的 IPv4 地址（主机字节序，便于计算伪首部校验和）
     uint32_t ipv4_numeric() const;
-    //! Create an Address from a 32-bit raw numeric IP address
+    //! 从 32 位整数（主机字节序）构造 Address
     static Address from_ipv4_numeric(const uint32_t ip_address);
-    //! Human-readable string, e.g., "8.8.8.8:53".
+    //! 人类可读字符串，如 "8.8.8.8:53"
     std::string to_string() const;
     //!@}
 
     //! \name Low-level operations
     //!@{
 
-    //! Size of the underlying address storage.
+    //! 地址的字节长度，传给 connect/bind 时需要
     socklen_t size() const { return _size; }
-    //! Const pointer to the underlying socket address storage.
+    //! 隐式转换为 const sockaddr *，让 Address 可以直接传给系统调用
+    //! 例如：connect(fd, address, address.size())  ← address 在这里触发此转换
     operator const sockaddr *() const { return _address; }
     //!@}
 };
